@@ -221,3 +221,29 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+
+# Credentials and secrets
+.env
+.env.*
+*.pem
+*.p8
+*.key
+credentials.json
+profiles.yml
+
+# dbt generated files
+target/
+dbt_packages/
+logs/
+
+# Generated data
+data/
+*.parquet
+
+# IDE
+.vscode/
+.idea/
+
+
