@@ -272,3 +272,225 @@ def generate_backfill(
         "orders": orders,
         "delivery_events": delivery_events
     }
+
+
+
+# ==========================================
+# INCREMENTAL DATA GENERATION
+# ==========================================
+
+INCREMENTAL_START = datetime(
+    2026, 12, 14, 8, 0, tzinfo=UTC
+)
+
+ORDERS_PER_HOUR = 50
+LOOKBACK_HOURS = 4
+LATE_EVENT_RATE = 0.03
+LATE_DELAY_MINUTES = 60
+
+EVENT_TO_STATUS = {
+    "order_placed": "placed",
+    "order_accepted": "accepted",
+    "order_ready": "ready",
+    "order_picked_up": "picked_up",
+    "order_delivered": "delivered",
+    "order_cancelled": "cancelled"
+}
+
+
+def parse_timestamp(value):
+    return datetime.fromisoformat(
+        value.replace("Z", "+00:00")
+    )
+
+
+def generate_hourly_orders(
+    hour_start,
+    customers_by_city,
+    restaurants_by_city,
+    couriers_by_city,
+    ingested_at
+):
+    hour_id = hour_start.strftime("%Y%m%dT%H%M%SZ")
+    rng = stable_rng(f"incremental-v1:{hour_id}")
+
+    results = []
+
+    for i in range(1, ORDERS_PER_HOUR + 1):
+
+        city = choose_city(rng)
+
+        customer = rng.choice(customers_by_city[city])
+        restaurant = rng.choice(restaurants_by_city[city])
+        courier = rng.choice(couriers_by_city[city])
+
+        created_at = hour_start + timedelta(
+            seconds=rng.randrange(3600)
+        )
+
+        order_id = f"ORD_INC_{hour_id}_{i:04d}"
+
+        order, events = generate_order(
+            rng,
+            order_id,
+            created_at,
+            customer,
+            restaurant,
+            courier,
+            ingested_at
+        )
+
+        results.append((order, events, courier))
+
+    return results
+
+
+def get_event_available_time(event):
+
+    event_time = parse_timestamp(event["event_time"])
+
+    if event["event_type"] == "order_placed":
+        return event_time
+
+    rng = stable_rng(f"delay-v1:{event['event_id']}")
+
+    if rng.random() < LATE_EVENT_RATE:
+        return event_time + timedelta(
+            minutes=LATE_DELAY_MINUTES
+        )
+
+    return event_time
+
+
+def generate_incremental(batch_time):
+
+    window_end = batch_time
+    window_start = batch_time - timedelta(hours=1)
+
+    ingested_at = utc_string(batch_time)
+
+    customers, restaurants, couriers = generate_dimensions(
+        ingested_at
+    )
+
+    customers_by_city = group_by_city(customers)
+    restaurants_by_city = group_by_city(restaurants)
+    couriers_by_city = group_by_city(couriers)
+
+    orders = []
+    delivery_events = []
+
+    new_orders = 0
+    order_updates = 0
+    delayed_events = 0
+
+    # Reconstruct current and recent hourly orders.
+    for hours_ago in range(LOOKBACK_HOURS):
+
+        hour_start = window_start - timedelta(
+            hours=hours_ago
+        )
+
+        if hour_start < INCREMENTAL_START:
+            continue
+
+        hourly_orders = generate_hourly_orders(
+            hour_start,
+            customers_by_city,
+            restaurants_by_city,
+            couriers_by_city,
+            ingested_at
+        )
+
+        for final_order, events, courier in hourly_orders:
+
+            for event in events:
+
+                event_time = parse_timestamp(
+                    event["event_time"]
+                )
+
+                event_type = event["event_type"]
+
+                # Emit order versions when the
+                # operational status changes.
+                if window_start <= event_time < window_end:
+
+                    order_version = final_order.copy()
+
+                    order_version["status"] = (
+                        EVENT_TO_STATUS[event_type]
+                    )
+
+                    order_version["updated_at"] = (
+                        event["event_time"]
+                    )
+
+                    order_version["ingested_at"] = (
+                        ingested_at
+                    )
+
+                    # Assign the courier at pickup.
+                    if event_type in (
+                        "order_picked_up",
+                        "order_delivered"
+                    ):
+                        order_version["courier_id"] = (
+                            courier["courier_id"]
+                        )
+                    else:
+                        order_version["courier_id"] = None
+
+                    orders.append(order_version)
+
+                    if event_type == "order_placed":
+                        new_orders += 1
+                    else:
+                        order_updates += 1
+
+                # Independently emit lifecycle events
+                # according to their availability time.
+                available_time = get_event_available_time(
+                    event
+                )
+
+                if window_start <= available_time < window_end:
+
+                    event_record = event.copy()
+                    event_record["ingested_at"] = ingested_at
+
+                    delivery_events.append(event_record)
+
+                    if available_time > event_time:
+                        delayed_events += 1
+
+    # Inject duplicate source records.
+    rng = stable_rng(f"duplicates-v1:{ingested_at}")
+
+    order_duplicates = rng.sample(
+        orders,
+        int(len(orders) * 0.02)
+    )
+
+    event_duplicates = rng.sample(
+        delivery_events,
+        int(len(delivery_events) * 0.02)
+    )
+
+    orders.extend(order_duplicates)
+    delivery_events.extend(event_duplicates)
+
+    rng.shuffle(orders)
+    rng.shuffle(delivery_events)
+
+    return {
+        "orders": orders,
+        "delivery_events": delivery_events
+    }, {
+        "new_orders": new_orders,
+        "order_updates": order_updates,
+        "delayed_events": delayed_events,
+        "order_duplicates": len(order_duplicates),
+        "event_duplicates": len(event_duplicates)
+    }
+
