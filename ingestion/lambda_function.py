@@ -8,8 +8,11 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from botocore.exceptions import ClientError
 
-from data_generator import generate_backfill
-
+from data_generator import (
+    generate_backfill,
+    generate_incremental,
+    INCREMENTAL_START
+)
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -69,7 +72,7 @@ def upload_records(entity, records, batch_id, ingestion_date):
     }
 
 
-def lambda_handler(event, context):
+def backfill_handler(event, context):
 
     mode = event["mode"]
     batch_id = event["batch_id"]
@@ -150,3 +153,83 @@ def lambda_handler(event, context):
         "total_records": total_records,
         "results": results
     }
+
+
+
+def incremental_handler(event, context):
+
+    batch_time = datetime.fromisoformat(
+        event["batch_time"].replace("Z", "+00:00")
+    )
+
+    if batch_time.tzinfo is None:
+        raise ValueError("batch_time must include a timezone")
+
+    batch_time = batch_time.astimezone(timezone.utc)
+
+    if batch_time.minute or batch_time.second or batch_time.microsecond:
+        raise ValueError(
+            "Incremental batch time must be an exact UTC hour"
+        )
+
+    if batch_time <= INCREMENTAL_START:
+        raise ValueError(
+            "Batch time must be after incremental start"
+        )
+
+    if batch_time > datetime.now(timezone.utc):
+        raise ValueError("Batch time cannot be in the future")
+
+    batch_id = batch_time.strftime("inc_%Y%m%dT%H%M%SZ")
+    ingestion_date = batch_time.date().isoformat()
+
+    logger.info(
+        "Starting incremental batch | Batch=%s",
+        batch_id
+    )
+
+    datasets, statistics = generate_incremental(
+        batch_time
+    )
+
+    results = []
+
+    for entity, records in datasets.items():
+
+        if not records:
+            continue
+
+        result = upload_records(
+            entity,
+            records,
+            batch_id,
+            ingestion_date
+        )
+
+        results.append(result)
+
+    logger.info(
+        "Incremental statistics: %s",
+        json.dumps(statistics)
+    )
+
+    return {
+        "status": "success",
+        "mode": "incremental",
+        "batch_id": batch_id,
+        "statistics": statistics,
+        "results": results
+    }
+
+
+def lambda_handler(event, context):
+
+    mode = event.get("mode")
+
+    if mode == "backfill":
+        return backfill_handler(event, context)
+
+    if mode == "incremental":
+        return incremental_handler(event, context)
+
+    raise ValueError(f"Unsupported mode: {mode}")
